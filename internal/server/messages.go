@@ -145,8 +145,8 @@ type messagesCitation struct {
 
 // messagesTextBlock 承载 citations 的文本块。
 type messagesTextBlock struct {
-	Type      string            `json:"type"`
-	Text      string            `json:"text"`
+	Type      string             `json:"type"`
+	Text      string             `json:"text"`
 	Citations []messagesCitation `json:"citations,omitempty"`
 }
 
@@ -158,13 +158,13 @@ type messagesUsage struct {
 
 // messagesResponse Anthropic Messages 响应。
 type messagesResponse struct {
-	ID           string `json:"id"`
-	Type         string `json:"type"`
-	Role         string `json:"role"`
-	Model        string `json:"model"`
-	Content      []any  `json:"content"`
-	StopReason   string `json:"stop_reason"`
-	StopSequence any    `json:"stop_sequence"`
+	ID           string        `json:"id"`
+	Type         string        `json:"type"`
+	Role         string        `json:"role"`
+	Model        string        `json:"model"`
+	Content      []any         `json:"content"`
+	StopReason   string        `json:"stop_reason"`
+	StopSequence any           `json:"stop_sequence"`
 	Usage        messagesUsage `json:"usage"`
 }
 
@@ -277,10 +277,12 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 
 	out, fail := h.runSearch(r.Context(), query, 0, searchMetaFromRequest(r))
 	if fail != nil {
-		// Anthropic 错误类型映射：限流用 rate_limit_error，其余用 api_error，
-		// 与真实 Anthropic 的错误词表保持可识别。
+		// Anthropic 错误类型映射：计费/限流用 rate_limit_error，请求级 400 用
+		// invalid_request_error，其余用 api_error，与真实 Anthropic 的错误词表保持
+		// 可识别。注意状态码与类型解耦：限流类走 503（可重试）但类型仍是
+		// rate_limit_error，客户端据此退避而不是当成请求格式错误。
 		errType := "api_error"
-		if fail.status == http.StatusTooManyRequests {
+		if fail.rateLimited {
 			errType = "rate_limit_error"
 		} else if fail.status == http.StatusBadRequest {
 			errType = "invalid_request_error"

@@ -615,6 +615,15 @@ func Classify(status int, body string) ErrKind {
 	if (status == http.StatusTooManyRequests && hasBusinessCode(body, "6021")) || isQueueFullBody(lower) {
 		return ErrUpstreamBusy
 	}
+	// 6004 模型级额度限流：上游有时**不用 429**，而是 400 + 同一业务码返回。
+	// 实测文案如 "usage exceeds frequency limit, but don't worry, your usage will
+	// reset at …"——既没有 "rate limit" 也没有 "usage limit" 字样，状态码又是 400，
+	// 按文案/状态码都识别不到，会落进 ErrClient：账号不冷却、轮换后仍反复选中同一个
+	// 被限流的号，客户端最终收到一条 4xx（现为 5xx）。业务码比状态码与文案都更权威，
+	// 带 6004 一律按限流处置（后续 applyErrorPolicy 会按 IsModelRateLimit 写模型级冷却）。
+	if hasBusinessCode(body, modelRateLimitCode) {
+		return ErrSoftRate
+	}
 	// status==429 先于 hardMarkers：限流响应 body 高频携带 "quota exceeded"/
 	// "额度不足" 等跨计费/限流两界的措辞，hardMarkers 先判会把限流误归
 	// ErrHardCredit 硬冷却到次日 04:00，白扔号约 12h。状态码是比关键词更权威的

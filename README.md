@@ -510,7 +510,7 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 | 分类 | 触发条件 | 账号处置 | 恢复 |
 |---|---|---|---|
 | 余额不足 | HTTP 402 / body 含余额关键词 | 硬冷却到**次日 04:00**（本地时区） | 签到（09/21 点）余额恢复自动解冻 |
-| 频控 | HTTP 429 / 限流文案（不限状态码） | 软冷却 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）。**`code 6004`（模型级）带「将在 … 重置」时**冷却到上游重置墙钟并豁免切模型（见[常见问题](#429-code6004模型级限流的冷却语义)） | 到期自动恢复 / 成功清零退避 |
+| 频控 | HTTP 429 / 限流文案（不限状态码）/**任意状态码 + `code 6004`** | 软冷却 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）。**`code 6004`（模型级）带「将在 … 重置」时**冷却到上游重置墙钟并豁免切模型（见[常见问题](#429-code6004模型级限流的冷却语义)） | 到期自动恢复 / 成功清零退避 |
 | Session 失效 | body 含 `Offline user session not found` / `12153` | **连续 3 次**才永久禁用（一次 12153 多为临时抖动：网络 / 闪断 / refresh 竞态）；刷新成功 / 任意成功 / 手工复活清计数 | 人工重新登录（`login.sh`）或 `ReviveDisabled` 复活 |
 | 上游 404 | HTTP 404 | 软冷却固定 60s（不随 `soft_rate`、不单独退避） | 到期自动恢复 |
 | 服务端错误 | HTTP ≥500 | 喂连续失败计数，达阈值熔断 | 熔断到期 / 成功清零 |
@@ -519,6 +519,18 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 | 客户端错误 | 其余 4xx / 业务 `code≠0` | 不处罚，换号重试 | 即时 |
 
 请求体解析失败（`11101`）与内容拦截一样**不罚账号**：问题在请求内容而非账号健康。网关不做请求体截断与预拦截，`11101` 均为客户端发来的畸形 JSON。
+
+**回给客户端的 HTTP 状态码**：计费 / 限流 / 容量类一律 **5xx**，不再回 4xx。OpenAI / Anthropic 官方 SDK 只在 5xx（含 429）上自动重试与故障转移；回 4xx 会被客户端当成「请求写错了」直接抛给用户，把本可自愈的等待变成终态失败（典型：上游 `400` + `code 6004` 被包装成 `400 invalid_request_error`）。
+
+| 情形 | 状态码 | `error.code` |
+|---|---|---|
+| 全池限流（含 `429`、`6004` 模型额度用尽） | `503` | `rate_limit_exceeded` / `model_rate_limited` |
+| 全池余额不足 | `503` | `insufficient_credit` |
+| 渠道打满（`6021 queue.full`）/ 上游 5xx / 账号故障 | `503` | `upstream_busy` / `no_healthy_account` |
+| 请求级错误（参数 / 内容 / 图片 / 上下文超限 / 模型不存在或无权） | `400` | `bad_params` / `content_blocked` / `image_invalid` / `prompt_too_long` / `model_unavailable` |
+| 鉴权失败 | `401` | `invalid_api_key` |
+
+已知恢复时刻时响应另带 `Retry-After`（秒），SDK 会按它退避。`/v1/search/messages` 同口径：限流回 `503` 但 Anthropic 错误类型仍是 `rate_limit_error`。
 
 **熔断器**：所有冷却入口与 5xx 共用唯一连续失败计数器 `fails`；累计达 `breaker_threshold`（默认 3）触发熔断，退避 `breaker_cooldown × 2^retryCount`，封顶 `6h`；成功清零。
 
@@ -968,6 +980,8 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 - **冷却到上游重置时间**：msg 带「将在 … 重置」时，账号冷却 `until` 精确等于该墙钟（按 UTC+8 解释），并封顶 `soft_rate_max`（默认 2h）
 - **切模型立即可用**：冷却由 6004 触发时会记录触发模型；同一账号改用**其他模型**请求时视为可用。同模型或未记录模型的冷却回到现状
 - **退回指数退避**：6004 无「将在 … 重置」文案，或非 6004 的普通软限流 → 仍是 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）
+- **业务码优先于状态码**：`code 6004` 无论上游用 `429` 还是 `400` 返回都按限流处置（`400` 的文案常是 `usage exceeds frequency limit…`，既无 `rate limit` 也无 `usage limit` 字样，只靠文案会漏判成普通 4xx）
+- **对客户端回 503**：全池该模型都处于 6004 冷却时，回 `503 model_rate_limited` 并带 `Retry-After`（等到重置即可用），不再是误导性的 `400`
 
 ### 多图会话请求体超限怎么办？
 

@@ -250,8 +250,10 @@ func TestMessagesSearchUpstreamErrorShape(t *testing.T) {
 		Upstream: up})
 
 	rec := doMessages(t, h, "", messagesBody("Perform a web search for the query: golang", true))
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("code=%d want 429", rec.Code)
+	// 限流类错误按政策回 5xx（客户端可重试），错误类型仍是 Anthropic 的
+	// rate_limit_error —— 状态码与类型解耦，SDK 才不会把它当请求格式错误。
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503", rec.Code)
 	}
 	var out struct {
 		Type  string `json:"type"`

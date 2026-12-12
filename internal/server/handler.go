@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"sync"
@@ -1224,6 +1225,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusServiceUnavailable
 	code := "no_healthy_account"
 	msg := "all accounts are temporarily unavailable, please retry later"
+	// retryAfter 已知的「多久后值得再试」：以 Retry-After 头回给客户端，
+	// SDK 的退避逻辑会直接采用（比瞎猜指数退避更快恢复）。
+	var retryAfter time.Duration
 	// 上游超时：轮转已在传输层分支止损（见 isUpstreamTimeout），这里给一条**能区分**
 	// 的文案，别混进"没有可用账号"——两者的排查方向完全不同。
 	if errors.Is(lastErr, errUpstreamTimeout) {
@@ -1239,11 +1243,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var ue *upstream.Error
 	if errors.As(lastErr, &ue) {
 		hint = h.hintOf(ue.Kind, ue.Msg, bareModel, reqHasImage, ue)
+		// 状态码统一走 clientStatusForUpstream：计费/限流/容量类 5xx，请求级 4xx。
+		status = clientStatusForUpstream(ue.Kind)
 		switch ue.Kind {
 		case upstream.ErrSoftRate:
-			status = http.StatusTooManyRequests
+			// 429 → 503：SDK 对 4xx 不重试，限流是"等一会儿就好"而不是"请求写错了"。
 			code = "rate_limit_exceeded"
 			msg = "rate limited: all accounts are cooling down, please wait a moment and try again"
+			retryAfter = ue.RetryAfter
+		case upstream.ErrHardCredit:
+			// 余额不足：同样是可自愈（签到/额度重置后恢复），回 5xx 让客户端退避。
+			code = "insufficient_credit"
+			msg = "insufficient credit on every account, please retry after the quota resets"
+			retryAfter = ue.RetryAfter
 		case upstream.ErrWafBlock:
 			if h.wafIP.active() {
 				// IP 级拦截措辞（fail-fast 终止路径）：网关出口 IP 被 WAF 拦截、
@@ -1262,9 +1274,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 11102「该后端无此模型」：上游原文（下方统一透传）已经写清了原因，但
 			// code 此前停在默认的 no_healthy_account —— 那是"服务端过载"的语义，
 			// 客户端据此会不断重试（#81 里就是 503 → 客户端自动重试 5 次），而真正
-			// 该做的是换个模型。用 400 + 明确的 code 把不可重试的性质讲清楚。
+			// 该做的是换个模型。用 400 + 明确的 code 把不可重试的性质讲清楚
+			// （状态码由 clientStatusForUpstream 给出 400）。
 			code = "model_unavailable"
-			status = http.StatusBadRequest
 		}
 		if s := strings.TrimSpace(ue.Msg); s != "" {
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
@@ -1278,23 +1290,47 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游原因，已在 hint 里原样带出，所以覆盖 message 不会丢掉上游信息，反而补上
 	// 了上游不会告诉客户端的两件事——「有几个号被挡」和「最早什么时候解封」。
 	//
-	// 用 400 而非 503：这是"你选的这个模型当前不可用"，不是"服务端暂时过载"。
-	// 换号重试必然同样失败，客户端不该按可重试错误处理。
+	// 状态码按阻塞成因分两种：
+	//   - 全部是限流（6004 模型级额度用尽）→ **503 + Retry-After**：等到重置就自愈，
+	//     客户端应退避重试。此前统一回 400，SDK 当成 invalid_request 直接失败，
+	//     用户看到的就是「400 + 上游 6004 原文」这种误导性形态。
+	//   - 模型不存在/无权限（11102/11158）→ **400**：换模型才有解，不该无限重试。
 	if modelBlock.Blocked {
-		code = "model_unavailable"
-		// 有上游原文时保留它（含 requestId，用户要拿去向上游反馈），只把"有几个号
-		// 被挡、最早何时解封"这类本地调度信息放进 gateway_hint。
-		if !upstreamMsgPassed {
-			msg = "model is unavailable on every account (per-model cooldown), try another model"
-		}
-		hint = fmt.Sprintf("model_blocked: %d account(s) cooling down this model", modelBlock.Count)
-		if !modelBlock.Until.IsZero() {
-			hint += "; earliest unblock at " + modelBlock.Until.Format(time.RFC3339)
+		if modelBlock.RateLimited {
+			code = "model_rate_limited"
+			if !upstreamMsgPassed {
+				msg = "model is temporarily rate-limited on every account, retry after the quota resets"
+			}
+			hint = fmt.Sprintf("model_rate_limited: %d account(s) hit the per-model quota", modelBlock.Count)
+			if !modelBlock.Until.IsZero() {
+				hint += "; earliest unblock at " + modelBlock.Until.Format(time.RFC3339)
+				retryAfter = time.Until(modelBlock.Until)
+			}
+			status = http.StatusServiceUnavailable
+		} else {
+			code = "model_unavailable"
+			// 有上游原文时保留它（含 requestId，用户要拿去向上游反馈），只把"有几个号
+			// 被挡、最早何时解封"这类本地调度信息放进 gateway_hint。
+			if !upstreamMsgPassed {
+				msg = "model is unavailable on every account (per-model cooldown), try another model"
+			}
+			hint = fmt.Sprintf("model_blocked: %d account(s) cooling down this model", modelBlock.Count)
+			if !modelBlock.Until.IsZero() {
+				hint += "; earliest unblock at " + modelBlock.Until.Format(time.RFC3339)
+			}
+			status = http.StatusBadRequest
 		}
 		if s := strings.TrimSpace(modelBlock.Reason); s != "" {
 			hint += "; upstream: " + s
 		}
-		status = http.StatusBadRequest
+	}
+	// 已知恢复时间 → 告知客户端（SDK 会按 Retry-After 退避，比盲目重试更快恢复）。
+	if retryAfter > 0 {
+		secs := int((retryAfter + time.Second - 1) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
 	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	st.status = status
@@ -1552,6 +1588,29 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+// clientStatusForUpstream 把上游错误类别映射成回给客户端的 HTTP 状态码。
+//
+// 政策：**计费 / 限流 / 容量类问题一律 5xx**。OpenAI / Anthropic 官方 SDK 只在
+// 5xx（以及 429）上自动重试与故障转移；把「余额不足、限流、渠道打满、WAF、上游
+// 5xx、账号故障」映射成 4xx，客户端会当成「请求写错了」直接抛给用户，把本可自愈
+// 的等待变成终态失败（典型现象：上游 6004 限流被包装成 400 invalid_request_error）。
+//
+// 请求级错误保留 4xx：同一 body 换号或重试结果完全一样，立即失败更省客户端配额。
+//   - ErrBadParams / ErrContentBlocked / ErrPromptTooLong / ErrImageInvalid → 400
+//   - ErrModelBlocked（11102/11158，模型不存在/无权限）→ 400，换模型才有解
+//
+// 其余（含未知 ErrClient）一律 503：宁可让客户端退避重试，也不把一个可能是
+// 账号/容量问题的错误伪装成「你请求写错了」。
+func clientStatusForUpstream(kind upstream.ErrKind) int {
+	switch kind {
+	case upstream.ErrBadParams, upstream.ErrContentBlocked, upstream.ErrPromptTooLong,
+		upstream.ErrImageInvalid, upstream.ErrModelBlocked:
+		return http.StatusBadRequest
+	default:
+		return http.StatusServiceUnavailable
+	}
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	raw, _ := json.Marshal(v)

@@ -30,6 +30,9 @@ type searchFailure struct {
 	status int
 	msg    string
 	hint   string
+	// rateLimited 该失败是计费/限流类（可等候自愈）：调用方据此选择
+	// Anthropic 的 rate_limit_error 错误类型（即使 HTTP 状态是 503）。
+	rateLimited bool
 }
 
 // searchMetaFromRequest 从入站请求头提取会话头族并补全聚合主键。
@@ -57,7 +60,6 @@ func searchMetaFromRequest(r *http.Request) upstream.ChatMeta {
 func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, meta upstream.ChatMeta) (*upstream.SearchOutcome, *searchFailure) {
 	tried := map[string]bool{}
 	var lastErr error
-	var lastStatus int
 	var lastKind upstream.ErrKind
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
@@ -82,11 +84,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 				lastErr = rerr
 				var ue *upstream.Error
 				if errors.As(rerr, &ue) {
-					lastStatus, lastKind = ue.Status, ue.Kind
+					lastKind = ue.Kind
 					h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
 				} else {
 					h.cfg.Pool.NoteFailures(acct.UID)
-					lastStatus = http.StatusServiceUnavailable
 				}
 				if !rotateBackoff(i, ctx) {
 					break
@@ -114,14 +115,13 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		lastErr = serr
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
-			lastStatus, lastKind = ue.Status, ue.Kind
+			lastKind = ue.Kind
 			// 与 chat 复用同一错误策略：余额不足/限流/WAF/账号故障各自冷却或熔断，
 			// model 传空——搜索没有模型维度，不写模型级冷却。
 			h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
 		} else {
 			// 传输层故障（非上游业务返回）：只喂连败计数，不按业务错误罚。
 			h.cfg.Pool.NoteFailures(acct.UID)
-			lastStatus = http.StatusServiceUnavailable
 		}
 		if !rotateBackoff(i, ctx) {
 			break
@@ -130,7 +130,8 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 
 	// 末端出口（与 chat 同口径）：
 	//   - 选不到号 / 传输层失败 → 503 no_healthy_account
-	//   - 上游错误 → 原文透传；限流语义映射 429，其余保留上游状态码（4xx 透传）
+	//   - 上游错误 → 原文透传；状态码走 clientStatusForUpstream：计费/限流/容量类
+	//     一律 5xx（可重试），仅请求级错误保留 4xx。
 	// gateway_hint 同样与 chat 对齐：本地调度错误给固定提示，上游错误按 Kind 判定，
 	// 让运维在一个字段里就能分清「池子没号」和「上游报错」。
 	hint := upstream.NoHealthyAccountHint()
@@ -141,13 +142,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			hint:   hint,
 		}
 	}
-	status := http.StatusServiceUnavailable
-	if lastStatus >= 400 && lastStatus < 500 {
-		status = lastStatus
-	}
-	if lastKind == upstream.ErrSoftRate {
-		status = http.StatusTooManyRequests
-	}
+	status := clientStatusForUpstream(lastKind)
 	var ue *upstream.Error
 	if errors.As(lastErr, &ue) {
 		// 搜索无模型维度（bareModel 传空、无图片判定），其余判定口径与 chat 一致。
@@ -155,6 +150,8 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			status: status,
 			msg:    ue.Msg,
 			hint:   h.hintOf(ue.Kind, ue.Msg, "", false, ue),
+			rateLimited: ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrHardCredit ||
+				ue.Kind == upstream.ErrUpstreamBusy,
 		}
 	}
 	return nil, &searchFailure{

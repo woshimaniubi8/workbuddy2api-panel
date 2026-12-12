@@ -850,6 +850,120 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 	}
 }
 
+// TestChatModelRateLimitedReturns503 回归：6004 模型级限流把全池挡住时，
+// 回给客户端的必须是 503 + model_rate_limited（+ Retry-After），而不是
+// 400 invalid_request —— 用户实报的正是「400 + 上游 6004 原文」，客户端把它
+// 当成请求写错了直接失败，明明等到重置就能用。
+func TestChatModelRateLimitedReturns503(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	until := time.Now().Add(30 * time.Minute)
+	p.CooldownSoftForModel("u1", time.Minute, until, "glm-5.3", "6004 model rate limit")
+	h := NewHandler(Config{Pool: p})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.3","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+	}
+	var resp struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("bad JSON: %v body=%s", err, rec.Body)
+	}
+	if resp.Error.Code != "model_rate_limited" {
+		t.Errorf("error.code=%q want model_rate_limited", resp.Error.Code)
+	}
+	if ra := rec.Header().Get("Retry-After"); ra == "" {
+		t.Error("限流且已知重置时间时必须带 Retry-After")
+	}
+}
+
+// TestChatModelUnavailableStays400 对照：11102（模型不存在）不是限流，换模型才有解，
+// 必须继续回 400 model_unavailable —— 不能被「限流一律 5xx」的新政策带偏。
+func TestChatModelUnavailableStays400(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	p.BlockModelBackoff("u1", "glm-5.3", upstream.ModelBlockReason)
+	h := NewHandler(Config{Pool: p})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.3","messages":[]}`)))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d want 400 body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "model_unavailable") {
+		t.Errorf("body=%s want model_unavailable", rec.Body)
+	}
+}
+
+// TestChatSoftRateTerminalReturns503 账号级限流走到末端时也必须是 5xx：
+// SDK 只在 5xx/429 上退避重试，429 虽可重试但会被部分客户端当成 4xx 终态。
+func TestChatSoftRateTerminalReturns503(t *testing.T) {
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 429, `{"code":1,"msg":"rate limit"}`, false
+	})
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "rate_limit_exceeded") {
+		t.Errorf("body=%s want rate_limit_exceeded", rec.Body)
+	}
+}
+
+// TestChat400Code6004Returns503 端到端复现用户实报的形态：上游用 **400**（不是 429）
+// + `code 6004` + "usage exceeds frequency limit … will reset at …" 返回。
+// 网关必须：
+//  1. 按限流分类（文案里既无 "rate limit" 也无 "usage limit"，只有业务码能识别），
+//     写模型级冷却而不是当成普通 4xx 轮转；
+//  2. 对客户端回 503 model_rate_limited（+ Retry-After），而不是 400 invalid_request。
+func TestChat400Code6004Returns503(t *testing.T) {
+	reset := time.Now().Add(45 * time.Minute)
+	ts := reset.In(upstream.SoftRateResetLoc()).Format("2006-01-02 15:04:05")
+	body := `{"code":6004,"msg":"usage exceeds frequency limit, but don't worry, your usage will reset at ` +
+		ts + ` UTC+8, alternatively, you can switch to the other models to continue using it.",` +
+		`"requestId":"f24c0b495266422cf69ac4d7799d8251","resetAt":1797068401,"extra":{"resetAt":1797068401}}`
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return http.StatusBadRequest, body, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.3","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "model_rate_limited") {
+		t.Errorf("body=%s want model_rate_limited", rec.Body)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("want Retry-After（上游给了重置时间）")
+	}
+	// 模型级冷却已写入：该模型不可选，切模型仍可选（6004 的语义）。
+	if got := p.PickExcludingForModel(nil, "glm-5.3"); got != nil {
+		t.Errorf("6004 后该模型应不可选，got %+v", got)
+	}
+	if got := p.PickExcludingForModel(nil, "hy3-x"); got == nil {
+		t.Error("切模型应仍可选（模型级豁免）")
+	}
+}
+
 func TestChatSessionDeadDisables(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 401, `{"code":12153,"msg":"Offline user session not found"}`, false

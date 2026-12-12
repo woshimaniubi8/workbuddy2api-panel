@@ -87,6 +87,12 @@ func TestClassify(t *testing.T) {
 		{400, `{"code":11158,"msg":"model [gpt-5.6-sol] is not allowed for user type [personal_free_user]"}`, ErrModelBlocked},
 		{400, `{"error":{"code":"11158","message":"model is not allowed for user type"}}`, ErrModelBlocked},
 		{429, `{"code":11158,"msg":"model is not allowed for user type"}`, ErrSoftRate},
+		// 6004 有时以 400（而不是 429）返回，且文案 "usage exceeds frequency limit"
+		// 既没有 "rate limit" 也没有 "usage limit" 字样 —— 只有业务码能识别。漏判会落进
+		// ErrClient：账号不冷却、轮换后反复选中同一个被限流的号，客户端最后只看到一条
+		// 4xx（现在按政策是 5xx）的上游原文。
+		{400, `{"code":6004,"msg":"usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-12 17:40:01 UTC+8, alternatively, you can switch to the other models to continue using it.","requestId":"f24c0b495266422cf69ac4d7799d8251","resetAt":1797068401,"extra":{"resetAt":1797068401}}`, ErrSoftRate},
+		{400, `{"code": 6004, "msg":"model usage limit exceeded"}`, ErrSoftRate},
 		// 11102 撞在 requestId 上不算（不得误避让可用模型）。
 		{404, `{"requestId":"11102","msg":"ok"}`, ErrNotFound},
 		// 429 + 11102 → 限流语义（ErrSoftRate），不是模型不存在。

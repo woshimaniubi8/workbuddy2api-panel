@@ -370,6 +370,18 @@ type ModelBlockStatus struct {
 	Reason  string    // 冷却原因（通常为上游原文，如 "11102 model ... not found"）
 	Until   time.Time // 最早解封时间（零值 = 上游未给重置时刻）
 	Count   int       // 因此被挡的账号数
+	// RateLimited true = 挡住的账号**全部**是限流（6004 模型级额度用尽）写入的，
+	// 等到 Until 即自愈。false = 至少一个号是「模型不存在/无权限」（11102/11158），
+	// 换模型或换账号才是解法。上层据此选择 5xx（可重试）还是 4xx（不可重试）。
+	RateLimited bool
+}
+
+// isRateLimitCooldownReason 报告模型级冷却是否由限流（6004）写入。
+// reason 由本仓库自己生成：限流固定 "6004 model rate limit[ (reset unknown)]"，
+// 模型不存在/无权限是 upstream.ModelBlockReason* 常量（"11102…"/"11158…"）。
+// 前缀判定足够精确，且不受上游文案变化影响。
+func isRateLimitCooldownReason(reason string) bool {
+	return strings.HasPrefix(reason, "6004")
 }
 
 // ModelBlocked 报告该模型是否在全池范围内被模型级冷却挡住。
@@ -402,6 +414,7 @@ func (p *Pool) ModelBlockedForRealm(model, realm string) ModelBlockStatus {
 	now := time.Now()
 
 	var st ModelBlockStatus
+	rateLimited := 0 // 其中「限流（6004）写入」的条目数
 	for _, e := range p.byUID {
 		if realm != "" && e.a.Realm() != realm {
 			continue
@@ -420,6 +433,9 @@ func (p *Pool) ModelBlockedForRealm(model, realm string) ModelBlockStatus {
 			if st.Reason == "" {
 				st.Reason = mc.Reason
 			}
+			if isRateLimitCooldownReason(mc.Reason) {
+				rateLimited++
+			}
 			// 取最早解封：那才是"再等多久值得重试"的答案。
 			if !mc.Until.IsZero() && (st.Until.IsZero() || mc.Until.Before(st.Until)) {
 				st.Until = mc.Until
@@ -431,6 +447,9 @@ func (p *Pool) ModelBlockedForRealm(model, realm string) ModelBlockStatus {
 		return ModelBlockStatus{}
 	}
 	st.Blocked = true
+	// 只有全部阻塞都是限流时才可按「稍后重试」语义回 5xx；混入 11102/11158
+	// （模型不存在/无权限）时必须保留 4xx，否则客户端会无限重试一个换模型才有解的错。
+	st.RateLimited = rateLimited == st.Count && rateLimited > 0
 	return st
 }
 
